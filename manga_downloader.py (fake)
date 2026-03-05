@@ -1,0 +1,132 @@
+import customtkinter as ctk
+import cloudscraper
+from bs4 import BeautifulSoup
+import threading, os, io, re
+from PIL import Image
+
+class JoeMangaApp(ctk.CTk):
+    def __init__(self):
+        super().__init__()
+        self.title("Joe's God-Tier Archiver V11.2 🚀")
+        self.geometry("700x950")
+        self.create_new_scraper()
+        
+        self.main_scroll = ctk.CTkScrollableFrame(self, width=670, height=930)
+        self.main_scroll.pack(padx=10, pady=10, fill="both", expand=True)
+
+        ctk.CTkLabel(self.main_scroll, text="MANGA ARCHIVER (STABLE BUILD)", font=("Arial", 20, "bold")).pack(pady=10)
+        
+        self.site_var = ctk.StringVar(value="Toonily")
+        self.site_dropdown = ctk.CTkOptionMenu(self.main_scroll, values=["Toonily", "Hiperdex"], variable=self.site_var)
+        self.site_dropdown.pack(pady=5)
+
+        self.entry = ctk.CTkEntry(self.main_scroll, width=450, placeholder_text="manga-slug-here (e.g. secret-class)")
+        self.entry.pack(pady=5)
+        
+        ctk.CTkButton(self.main_scroll, text="LOAD CHAPTER LIST 🔍", command=self.search_manga).pack(pady=10)
+
+        batch_frame = ctk.CTkFrame(self.main_scroll)
+        batch_frame.pack(pady=10, padx=20, fill="x")
+        
+        ctk.CTkLabel(batch_frame, text="BATCH RANGE", font=("Arial", 14, "bold")).pack(pady=5)
+        
+        input_inner = ctk.CTkFrame(batch_frame, fg_color="transparent")
+        input_inner.pack(pady=5)
+        
+        self.start_ch = ctk.CTkEntry(input_inner, width=80, placeholder_text="From")
+        self.start_ch.pack(side="left", padx=10)
+        self.end_ch = ctk.CTkEntry(input_inner, width=80, placeholder_text="To")
+        self.end_ch.pack(side="left", padx=10)
+
+        self.result_frame = ctk.CTkScrollableFrame(self.main_scroll, width=600, height=300, label_text="Chapter Status")
+        self.result_frame.pack(pady=10)
+        self.chapter_data = [] 
+
+        self.dl_btn = ctk.CTkButton(self.main_scroll, text="START BATCH DOWNLOAD ⚡", 
+                                   fg_color="green", height=60, font=("Arial", 16, "bold"),
+                                   command=self.start_batch_thread)
+        self.dl_btn.pack(pady=20)
+
+        self.debug_box = ctk.CTkTextbox(self.main_scroll, width=600, height=120)
+        self.debug_box.pack(pady=10)
+
+    def log(self, msg):
+        self.debug_box.insert("end", f"> {msg}\n"); self.debug_box.see("end")
+
+    def create_new_scraper(self):
+        self.scraper = cloudscraper.create_scraper(
+            browser={'browser': 'chrome', 'platform': 'windows', 'desktop': True}
+        )
+
+    def search_manga(self):
+        query = self.entry.get().strip().replace(" ", "-").lower()
+        url = f"https://toonily.com/webtoon/{query}/"
+        threading.Thread(target=self.fetch_chapters, args=(url,), daemon=True).start()
+
+    def fetch_chapters(self, url):
+        try:
+            res = self.scraper.get(url, timeout=15)
+            soup = BeautifulSoup(res.text, 'html.parser')
+            links = soup.select('.wp-manga-chapter a')
+            for w in self.result_frame.winfo_children(): w.destroy()
+            self.chapter_data = []
+            for link in reversed(links):
+                item_frame = ctk.CTkFrame(self.result_frame, fg_color="transparent")
+                item_frame.pack(fill="x", pady=2)
+                ctk.CTkLabel(item_frame, text=link.text.strip(), width=150, anchor="w").pack(side="left", padx=5)
+                bar = ctk.CTkProgressBar(item_frame, width=250); bar.set(0); bar.pack(side="right", padx=10)
+                self.chapter_data.append({'title': link.text.strip(), 'url': link.get('href'), 'bar': bar})
+            self.log(f"Ready! Found {len(self.chapter_data)} chapters. ✅")
+        except Exception as e: self.log(f"Error: {e}")
+
+    def start_batch_thread(self):
+        threading.Thread(target=self.batch_logic, daemon=True).start()
+
+    def batch_logic(self):
+        try:
+            s, e = int(self.start_ch.get()), int(self.end_ch.get())
+        except: return self.log("Enter a valid range! 🔢")
+
+        # JOE: Slugify the name to prevent folder errors
+        manga_name = self.entry.get().strip().replace(" ", "-")
+        root_dir = os.path.join("Archived_Manga", manga_name)
+        os.makedirs(root_dir, exist_ok=True)
+
+        to_download = []
+        for item in self.chapter_data:
+            match = re.search(r'(\d+)', item['title'])
+            if match and s <= int(match.group(1)) <= e:
+                to_download.append(item)
+
+        for item in to_download:
+            ch_folder = os.path.join(root_dir, item['title'].replace(" ", "_").replace(":", ""))
+            os.makedirs(ch_folder, exist_ok=True)
+            
+            try:
+                res = self.scraper.get(item['url'], headers={'Referer': item['url']}, timeout=20)
+                soup = BeautifulSoup(res.text, 'html.parser')
+                # Strict filter for real panels
+                imgs = [img.get('data-src') or img.get('src') for img in soup.find_all('img')]
+                valid = [i.strip() for i in imgs if i and 'http' in i and ('chapter' in i or 'manga' in i)]
+                
+                if not valid: continue
+
+                for i, link in enumerate(valid):
+                    try:
+                        r = self.scraper.get(link, headers={'Referer': item['url']}, stream=True, timeout=10)
+                        if r.status_code == 200:
+                            img = Image.open(io.BytesIO(r.content)).convert("RGB")
+                            img.save(os.path.join(ch_folder, f"{i:03}.jpg"), "JPEG", quality=85)
+                        item['bar'].set((i + 1) / len(valid))
+                    except: continue
+                
+                self.log(f"Done: {item['title']} ✅")
+            except: continue
+
+        self.log("BATCH FINISHED! 📚✨")
+        # Final safety check before opening folder
+        if os.path.exists(root_dir):
+            os.startfile(root_dir)
+
+if __name__ == "__main__":
+    app = JoeMangaApp(); app.mainloop()
